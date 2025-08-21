@@ -1,0 +1,20 @@
+Hi, I am building a transaction categorization app. 
+
+Inputs
+- A .csv file containing bank transactions 
+- A description column name as 
+
+Output 
+- A downloadable .csv with a new category column
+
+
+Flow
+- User launches app
+- Uploads file and adds column name
+- Hits process button
+- App uses local ollama server (configured in a .env file) with a very good prompt to classify the transactions into elaborate categories for budgeting. This classification will be done in batches to not overwhelm the server.
+- App displays loading icon and progress bar as transactions get processed
+- After all transactions are classified, the app displays the final output,  and gives a download button so that the user can download the file
+
+
+Please create this app from scratch according to the above specifications.
