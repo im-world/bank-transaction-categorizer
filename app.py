@@ -1,62 +1,104 @@
 import streamlit as st
 import pandas as pd
-import requests
-import json
 from dotenv import load_dotenv
 import os
 import time
 
+import instructor
+from openai import OpenAI
+from pydantic import BaseModel, Field
+from typing import List
+
 # Load environment variables
-load_dotenv()
+load_dotenv(override=True)
 
 # Configuration
-OLLAMA_API_URL = os.getenv('OLLAMA_API_URL')
-MODEL_NAME = os.getenv('MODEL_NAME')
-BATCH_SIZE = int(os.getenv('BATCH_SIZE', 50))
+OLLAMA_BASE_URL = "http://localhost:11434/v1"
+MODEL_NAME = os.getenv('MODEL_NAME', 'gemma4:e4b')
+BATCH_SIZE = int(os.getenv('BATCH_SIZE', 24))
 
-def classify_transaction(description):
-    """
-    Classify a single transaction using Ollama API
-    """
-    prompt = f"""You are a financial transaction classifier. Based on the following transaction description,
-    classify it into one of these categories:
-    - Housing (Rent, Mortgage, Utilities, Maintenance)
-    - Transportation (Car payments, Gas, Public transit, Car maintenance)
-    - Food (Groceries, Restaurants, Take-out)
-    - Healthcare (Medical bills, Medications, Insurance)
-    - Entertainment (Movies, Games, Streaming services, Hobbies)
-    - Shopping (Clothing, Electronics, Home goods)
-    - Education (Tuition, Books, Courses)
-    - Travel (Flights, Hotels, Vacation expenses)
-    - Personal Care (Haircuts, Gym, Beauty products)
-    - Insurance (Life, Property, Vehicle)
-    - Savings & Investments
-    - Debt Payments (Credit card, Loans)
-    - Gifts & Donations
-    - Other
+CATEGORIES_LIST = [
+    "Housing", "Transportation", "Food", "Healthcare",
+    "Entertainment", "Shopping", "Education", "Travel",
+    "Personal", "Insurance", "Investments", "Debt",
+    "Gifts", "Income", "Interest", "Fees"
+]
 
-    Transaction description: {description}
+class TransactionCategory(BaseModel):
+    id: str = Field(description="The exact numeric ID of the transaction")
+    category: str = Field(description="The single category assigned, chosen strictly from the allowed list")
+
+class BatchCategorization(BaseModel):
+    results: List[TransactionCategory]
+
+
+def classify_transactions_batch(transactions_dict):
+    """
+    Classify a batch of transactions using Instructor and Ollama API.
+    transactions_dict: { row_index: "transaction description" }
+    Returns: { row_index: "Category" }
+    """
+    transactions_text = ""
+    for idx, desc in transactions_dict.items():
+        transactions_text += f'ID: "{idx}" | Description: "{desc}"\n'
+
+    prompt = f"""You are a precise financial transaction classifier.
     
-    Return only the category name, nothing else."""
+    Categories List:
+    {', '.join(CATEGORIES_LIST)}
+
+    Rules:
+    1. Categorize EACH transaction using EXACTLY one category from the list above.
+    2. NEVER use the words "Expense", "Transfer", "Others", or "Other". Do not invent new categories!
+    3. You must format your response as valid JSON matching the exact schema. See the example below.
+    4. Use the Credit/Debit amounts (if provided) to help categorize: Debit indicates an expense/payment, while Credit indicates Income, refund, or a deposit.
+    5. VERY IMPORTANT: For UPI transactions (e.g. "UPI/P2A/.../Name /Memo/..."), the "Memo" part (like "Taxi", "hair c", "Imarti") often explains the expense. Extract the intent from these memos.
+    6. Rely on your knowledge of well-known company and brand names (e.g., "Zomato" -> Food, "Uber" -> Transportation, "Netflix" -> Entertainment) when they appear in the description.
+
+    EXPECTED JSON OUTPUT FORMAT:
+    {{
+      "results": [
+        {{
+          "id": "1",
+          "category": "Food"
+        }},
+        {{
+          "id": "2",
+          "category": "Income"
+        }}
+      ]
+    }}
+    
+    Transactions to classify:
+    {transactions_text}
+    """
 
     try:
-        response = requests.post(
-            OLLAMA_API_URL,
-            json={
-                "model": MODEL_NAME,
-                "prompt": prompt,
-                "stream": False
-            }
+        client = instructor.from_openai(
+            OpenAI(
+                base_url=OLLAMA_BASE_URL,
+                api_key="ollama" 
+            ),
+            mode=instructor.Mode.JSON
         )
-        if response.status_code == 200:
-            return response.json()['response'].strip()
-        else:
-            return "Other"
+        
+        resp = client.chat.completions.create(
+            model=MODEL_NAME,
+            response_model=BatchCategorization,
+            messages=[
+                {"role": "user", "content": prompt}
+            ],
+            max_retries=3
+        )
+        
+        parsed = { item.id: item.category for item in resp.results }
+        return parsed
+        
     except Exception as e:
-        st.error(f"Error in classification: {str(e)}")
-        return "Other"
+        st.error(f"Instructor parsing failed: {str(e)}")
+        return {}
 
-def process_transactions(df, description_column):
+def process_transactions(df, description_column, credit_column="None", debit_column="None"):
     """
     Process transactions in batches and update progress bar
     """
@@ -67,12 +109,40 @@ def process_transactions(df, description_column):
     
     for i in range(0, total_rows, BATCH_SIZE):
         batch = df.iloc[i:min(i+BATCH_SIZE, total_rows)]
+        
+        # Prepare batch dict
+        transactions_dict = {}
         for idx, row in batch.iterrows():
-            df.at[idx, 'Category'] = classify_transaction(str(row[description_column]))
-            progress = (i + len(batch)) / total_rows
-            progress_bar.progress(progress)
-            status_text.text(f"Processing transactions... {int(progress * 100)}% complete")
-            time.sleep(0.1)  # Small delay to prevent overwhelming the server
+            desc = str(row[description_column])
+            amounts = []
+            if credit_column != "None" and pd.notna(row[credit_column]):
+                try:
+                    if float(row[credit_column]) > 0:
+                        amounts.append(f"Credit: {row[credit_column]}")
+                except (ValueError, TypeError):
+                    amounts.append(f"Credit: {row[credit_column]}")
+                    
+            if debit_column != "None" and pd.notna(row[debit_column]):
+                try:
+                    if float(row[debit_column]) > 0:
+                        amounts.append(f"Debit: {row[debit_column]}")
+                except (ValueError, TypeError):
+                    amounts.append(f"Debit: {row[debit_column]}")
+            
+            transactions_dict[str(idx)] = f"{desc} | {' | '.join(amounts)}" if amounts else desc
+        
+        status_text.text(f"Processing transactions {i} to {min(i+BATCH_SIZE, total_rows)} of {total_rows}...")
+        
+        # Call batch inference
+        results = classify_transactions_batch(transactions_dict)
+        
+        # Update dataframe
+        for idx in transactions_dict.keys():
+            df.at[int(idx), 'Category'] = results.get(idx, "Error (Batch Failed)")
+            
+        progress = min(i + BATCH_SIZE, total_rows) / total_rows
+        progress_bar.progress(progress)
+        time.sleep(0.1)  # Small delay to prevent overwhelming the server
     
     status_text.text("Processing complete!")
     return df
@@ -92,15 +162,39 @@ def main():
         st.write("Available columns in your CSV:")
         columns = df.columns.tolist()
         description_column = st.selectbox("Select the description column", columns)
+        st.write("Select amount columns (optional, for charting):")
+        col1, col2 = st.columns(2)
+        with col1:
+            credit_column = st.selectbox("Credit / Income Column", ["None"] + columns)
+        with col2:
+            debit_column = st.selectbox("Debit / Expense Column", ["None"] + columns)
         
         # Process button
         if st.button("Process Transactions"):
             with st.spinner('Processing transactions...'):
-                processed_df = process_transactions(df, description_column)
+                processed_df = process_transactions(df, description_column, credit_column, debit_column)
                 
                 # Display results
                 st.write("Preview of categorized transactions:")
                 st.dataframe(processed_df.head())
+                
+                # Chart
+                st.write("### Category Breakdown")
+                plot_cols = []
+                if credit_column != "None":
+                    processed_df[credit_column] = pd.to_numeric(processed_df[credit_column], errors='coerce').fillna(0)
+                    plot_cols.append(credit_column)
+                if debit_column != "None":
+                    processed_df[debit_column] = pd.to_numeric(processed_df[debit_column], errors='coerce').fillna(0)
+                    if debit_column not in plot_cols:
+                        plot_cols.append(debit_column)
+                
+                if plot_cols:
+                    # Group by category for selected columns
+                    summary_df = processed_df.groupby('Category')[plot_cols].sum()
+                    st.bar_chart(summary_df)
+                else:
+                    st.bar_chart(processed_df['Category'].value_counts())
                 
                 # Download button
                 csv = processed_df.to_csv(index=False)
